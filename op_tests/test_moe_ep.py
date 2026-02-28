@@ -15,7 +15,7 @@ from aiter.fused_moe import (
 )
 
 from aiter.fused_moe_bf16_asm import asm_moe
-from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.shuffle import shuffle_scale_zero_lqq
 from aiter import ActivationType
 from aiter import pertoken_quant
 from aiter import dtypes
@@ -747,32 +747,6 @@ def moe_shuffle_32_16(x, eprt, M, N):
     return x
 
 
-def moe_shuffle_4_16(x: torch.Tensor, layout=(4, 16), use_int4=False) -> torch.Tensor:
-    x_type = x.dtype
-    if hasattr(torch, "float4_e2m1fn_x2") and x_type == torch.float4_e2m1fn_x2:
-        x = x.view(torch.uint8)
-
-    BN = 16
-    BK = 4
-    K = 1
-
-    assert (
-        x.shape[-2] % BN == 0
-    ), f"N dimension {x.shape[-2]} must be divisible by BN={BN}"
-    assert (
-        x.shape[-1] % BK == 0
-    ), f"K dimension {x.shape[-1]} must be divisible by BK={BK}"
-
-    x_ = x
-    x_ = x_.view(-1, x.shape[-2] // BN, BN, x.shape[-1] // BK, BK)
-    x_ = x_.permute(0, 1, 3, 2, 4)
-    x_ = x_.contiguous()
-    x_ = x_.view(*x.shape)
-
-    x_.is_shuffled = True
-    return x_
-
-
 def moe_pack_int4(
     in_buffer: torch.Tensor,
     eprt: int,
@@ -1142,10 +1116,10 @@ def test_fmoe_lqq(
             torch.randn((eprt * inter_dim), dtype=dtypes.bf16, device="cuda"), -1.0, 1.0
         )
     w1_qt, w1_scale = aiter.pertoken_quant(w1, quant_dtype=torch.int8, dtypeMax=118)
-
     w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero_uint8, w1_lqq_zero = moe_lqq_quant(w1_qt)
-    w1_qt_2 = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
-    # w1_qt = w1_qt_2
+    # w1_qt_1 = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
+    w1_qt_2 = moe_lqq_dequant_xor(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero_uint8)
+    w1_qt = w1_qt_2
     # print("w1_qt:", w1_qt.shape, w1_qt.dtype)
     # print("w1_lqq_uint4:", w1_lqq_uint4.shape, w1_lqq_uint4.dtype)
     # print("w1_lqq_scale:", w1_lqq_scale.shape, w1_lqq_scale.dtype)
@@ -1158,6 +1132,7 @@ def test_fmoe_lqq(
     # save_int8_to_file(w1_lqq_zero_uint8, "./feifei/w1_lqq_zero_uint8", format="text")
     # save_int8_to_file(w1_qt_2, "./feifei/w1_qt_2", format="text")
 
+    # -----------------------------------------------------------------------------------
     # shuffle w1 for kernel
     w1_lqq_uint4_shf_inter = moe_shuffle_inter(
         w1_lqq_uint4, eprt, sz_GU // model_dim // eprt, model_dim, 6
@@ -1180,9 +1155,9 @@ def test_fmoe_lqq(
     )
     w1_lqq = w1_lqq_pack.view(dtypes.i4x2)
     # save_buffer_to_file(w1_lqq_pack, "./feifei/w1_lqq_pack", format="binary")
-    w1_lqq_scale_shf = moe_shuffle_4_16(w1_lqq_scale, (4, 16), use_int4=False)
+    w1_lqq_scale_shf = shuffle_scale_zero_lqq(w1_lqq_scale, (4, 16))
     # save_buffer_to_file(w1_lqq_scale_shf, "./feifei/w1_lqq_scale_shf", format="binary")
-    w1_lqq_zero_uint8_shf = moe_shuffle_4_16(w1_lqq_zero_uint8, (4, 16), use_int4=False)
+    w1_lqq_zero_uint8_shf = shuffle_scale_zero_lqq(w1_lqq_zero_uint8, (4, 16))
     # save_buffer_to_file(
     #    w1_lqq_zero_uint8_shf, "./feifei/w1_lqq_zero_uint8_shf", format="binary"
     # )
@@ -1242,9 +1217,9 @@ def test_fmoe_lqq(
     w2_lqq_pack = moe_pack_int4(w2_lqq_uint4_shf2, eprt, model_dim, inter_dim)
     w2_lqq = w2_lqq_pack.view(dtypes.i4x2)
     # save_buffer_to_file(w2_lqq_pack, "./feifei/w2_lqq_pack", format="binary")
-    w2_lqq_scale_shf = moe_shuffle_4_16(w2_lqq_scale, (4, 16), use_int4=False)
+    w2_lqq_scale_shf = shuffle_scale_zero_lqq(w2_lqq_scale, (4, 16))
     # save_buffer_to_file(w2_lqq_scale_shf, "./feifei/w2_lqq_scale_shf", format="binary")
-    w2_lqq_zero_uint8_shf = moe_shuffle_4_16(w2_lqq_zero_uint8, (4, 16), use_int4=False)
+    w2_lqq_zero_uint8_shf = shuffle_scale_zero_lqq(w2_lqq_zero_uint8, (4, 16))
     # save_buffer_to_file(
     #    w2_lqq_zero_uint8_shf, "./feifei/w2_lqq_zero_uint8_shf", format="binary"
     # )

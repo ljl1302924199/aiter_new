@@ -111,3 +111,23 @@ def shuffle_scale_a16w4(
         shfl_scale = shfl_scale.permute(0, 1, 4, 6, 3, 5, 2).contiguous()
     # print("shf_scale shape:", shfl_scale.shape)
     return shfl_scale.view(*src.shape).contiguous()
+
+
+def shuffle_scale_zero_lqq(x: torch.Tensor, layout=(4, 16)) -> torch.Tensor:
+    BK, BN = layout
+
+    assert (
+        x.shape[-2] % BN == 0
+    ), f"N dimension {x.shape[-2]} must be divisible by BN={BN}"
+    assert (
+        x.shape[-1] % BK == 0
+    ), f"K dimension {x.shape[-1]} must be divisible by BK={BK}"
+
+    x_ = x
+    x_ = x_.view(-1, x.shape[-2] // BN, BN, x.shape[-1] // BK, BK)
+    x_ = x_.permute(0, 1, 3, 2, 4)
+    x_ = x_.contiguous()
+    x_ = x_.view(*x.shape)
+
+    x_.is_shuffled = True
+    return x_
