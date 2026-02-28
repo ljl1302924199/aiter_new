@@ -785,9 +785,9 @@ def moe_pack_int4(
         print("Neglect moe_init for NULL input/output")
         return None
 
-    if in_buffer.dtype != torch.int8:
-        print(f"Expected torch.int8 but got {in_buffer.dtype}")
-        return None
+    # if in_buffer.dtype != torch.int8:
+    #    print(f"Expected torch.int8 but got {in_buffer.dtype}")
+    #    return None
 
     # Check shape consistency
     if tuple(in_buffer.shape) != (eprt, M, N):
@@ -922,7 +922,8 @@ def save_int8_to_file(
 
             f.write("\nData:\n")
 
-            buffer_cpu_fp32 = buffer_cpu.to(torch.int8)
+            # buffer_cpu_fp32 = buffer_cpu.to(torch.int8)
+            buffer_cpu_fp32 = buffer_cpu
             flat_data = buffer_cpu_fp32.flatten().numpy()
             for i in range(len(flat_data)):
                 f.write(f"{flat_data[i]:d} ")
@@ -952,6 +953,56 @@ def load_binary_to_tensor(file_path, shape, dtype=torch.int8):
     tensor = torch.from_numpy(np_array).to(dtype)
 
     return tensor.reshape(shape).to("cuda")
+
+
+def moe_lqq_quant(
+    w_qt: torch.Tensor,
+    group_in_k_lqq: int = 64,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    quant_bits = 4
+    Qmax = 2**quant_bits - 1
+
+    assert w_qt.dtype == torch.int8, f"Input must be int8, got {w_qt.dtype}"
+    assert torch.all(w_qt >= -119) and torch.all(
+        w_qt <= 119
+    ), "Values must be in range [-119, 119]"
+
+    eprt, M, N = w_qt.shape
+    numGroups = N // group_in_k_lqq
+
+    assert (
+        N % group_in_k_lqq == 0
+    ), f"N={N} must be divisible by group_in_k_lqq={group_in_k_lqq}"
+
+    w_qt_fp32 = w_qt.to(torch.float32)
+    w_reshaped = w_qt_fp32.view(eprt, M, numGroups, group_in_k_lqq)
+
+    w_min = w_reshaped.min(dim=-1, keepdim=True)[0]
+    w_max = w_reshaped.max(dim=-1, keepdim=True)[0]
+
+    # scale
+    scale_fp32 = (w_max - w_min) / Qmax
+    scale_fp32.clamp(min=1.0e-3)
+    scale_u8 = scale_fp32.round().clamp(min=1).to(torch.uint8)
+    assert torch.all(scale_u8 > 0) and torch.all(
+        scale_u8 <= 16
+    ), "lqq scale must be in range (0, 16]"
+
+    # zero
+    zero_i8 = w_min.round().to(torch.int8)
+    zero_u8 = (zero_i8.to(torch.int16) + 128).to(torch.uint8)
+
+    # uint4
+    w_lqq_fp32 = (w_reshaped - w_min.to(torch.float32)) / scale_fp32
+    w_lqq_u4 = w_lqq_fp32.round().to(torch.uint8)
+
+    w_lqq_uint4 = w_lqq_u4.view(eprt, M, N).to(device)
+    w_lqq_scale = scale_u8.squeeze(-1).to(device)
+    w_lqq_zero_u8 = zero_u8.squeeze(-1).to(device)
+    w_lqq_zero_i8 = zero_i8.squeeze(-1).to(device)
+
+    return w_lqq_uint4, w_lqq_scale, w_lqq_zero_u8, w_lqq_zero_i8
 
 
 def test_fmoe_lqq(
@@ -1075,18 +1126,37 @@ def test_fmoe_lqq(
     # save_buffer_to_file(a1_qt, "./feifei/a1_qt", format="binary")
     # save_buffer_to_file(a1_scale, "./feifei/a1_scale", format="text")
 
-    # lqq init for kernel
-    w1_lqq_scale, w1_lqq_zero = moe_init_lqq(
-        eprt, GU_dqn_lqq_size // eprt // GU_dqn_k_lqq, GU_dqn_k_lqq, 1, -100, 100
-    )
-    # save_buffer_to_file(w1_lqq_scale, "./feifei/w1_lqq_scale", format="binary")
-    # save_buffer_to_file(w1_lqq_zero, "./feifei/w1_lqq_zero", format="binary")
-    w1_lqq_zero_uint8 = (w1_lqq_zero.to(torch.int16) + 128).to(torch.uint8)
-    # save_buffer_to_file(
-    #    w1_lqq_zero_uint8, "./feifei/w1_lqq_zero_uint8", format="binary"
-    # )
-    w1_lqq_uint4 = moe_init_uint4(eprt, sz_GU // model_dim // eprt, model_dim, 1)
-    # save_buffer_to_file(w1_lqq_uint4, "./feifei/w1_lqq_uint4", format="binary")
+    # -----------------------------------------------------------------------------------
+    if use_g1u1:
+        w1 = torch.randn(
+            (eprt, inter_dim * 2, model_dim), dtype=dtypes.bf16, device="cuda"
+        )
+        exp_bias1 = torch.clamp(
+            torch.randn((eprt, inter_dim * 2), dtype=dtypes.bf16, device="cuda"),
+            -1.0,
+            1.0,
+        )
+    else:
+        w1 = torch.randn((eprt, inter_dim, model_dim), dtype=dtypes.bf16, device="cuda")
+        exp_bias1 = torch.clamp(
+            torch.randn((eprt * inter_dim), dtype=dtypes.bf16, device="cuda"), -1.0, 1.0
+        )
+    w1_qt, w1_scale = aiter.pertoken_quant(w1, quant_dtype=torch.int8, dtypeMax=118)
+
+    w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero_uint8, w1_lqq_zero = moe_lqq_quant(w1_qt)
+    w1_qt_2 = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
+    # w1_qt = w1_qt_2
+    # print("w1_qt:", w1_qt.shape, w1_qt.dtype)
+    # print("w1_lqq_uint4:", w1_lqq_uint4.shape, w1_lqq_uint4.dtype)
+    # print("w1_lqq_scale:", w1_lqq_scale.shape, w1_lqq_scale.dtype)
+    # print("w1_lqq_zero:", w1_lqq_zero.shape, w1_lqq_zero.dtype)
+    # print("w1_lqq_zero_uint8:", w1_lqq_zero_uint8.shape, w1_lqq_zero_uint8.dtype)
+    # save_int8_to_file(w1_qt, "./feifei/w1_qt", format="text")
+    # save_int8_to_file(w1_lqq_uint4, "./feifei/w1_lqq_uint4", format="text")
+    # save_int8_to_file(w1_lqq_scale, "./feifei/w1_lqq_scale", format="text")
+    # save_int8_to_file(w1_lqq_zero, "./feifei/w1_lqq_zero", format="text")
+    # save_int8_to_file(w1_lqq_zero_uint8, "./feifei/w1_lqq_zero_uint8", format="text")
+    # save_int8_to_file(w1_qt_2, "./feifei/w1_qt_2", format="text")
 
     # shuffle w1 for kernel
     w1_lqq_uint4_shf_inter = moe_shuffle_inter(
@@ -1118,10 +1188,10 @@ def test_fmoe_lqq(
     # )
 
     # gu quant for cpu ref
-    w1_qt = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
+    # w1_qt = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
     # save_int8_to_file(w1_qt, "./feifei/w1_qt", format="text")
     # gu quant scale for cpu ref and kernel
-    w1_scale = moe_init_float(eprt, GU_dqn_size // eprt // GU_dqn_k, GU_dqn_k, 1)
+    # w1_scale = moe_init_float(eprt, GU_dqn_size // eprt // GU_dqn_k, GU_dqn_k, 1)
     # save_buffer_to_file(w1_scale, "./feifei/w1_scale", format="text")
 
     ######################################################################################
