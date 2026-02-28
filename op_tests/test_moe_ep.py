@@ -15,7 +15,7 @@ from aiter.fused_moe import (
 )
 
 from aiter.fused_moe_bf16_asm import asm_moe
-from aiter.ops.shuffle import shuffle_scale_zero_lqq
+from aiter.ops.shuffle import shuffle_scale_zero_lqq_a8w4, shuffle_weight_lqq_a8w4
 from aiter import ActivationType
 from aiter import pertoken_quant
 from aiter import dtypes
@@ -666,136 +666,6 @@ def moe_lqq_dequant_xor(
     return result_int8.view(eprt, M, N)
 
 
-def moe_shuffle_inter(
-    buffer: torch.Tensor,
-    eprt: int,
-    M: int,
-    N: int,
-    interExp: int,
-) -> torch.Tensor:
-
-    if buffer is None or buffer.numel() == 0:
-        print("Neglect moe_shuffle for NULL input")
-        return buffer
-
-    groupSize = (1 << interExp) * 2
-
-    if N % groupSize != 0:
-        raise ValueError(
-            f"N({N}) is not divisible by {groupSize} for interleave shuffle"
-        )
-
-    numGroups = N // groupSize
-
-    # Store original info
-    original_shape = buffer.shape
-    original_device = buffer.device
-    original_dtype = buffer.dtype
-
-    # Flatten and reshape to (eprt, M, N)
-    if buffer.dim() != 3:
-        buffer_flat = buffer.flatten()
-        buffer_reshaped = buffer_flat.view(eprt, M, N)
-    else:
-        buffer_reshaped = buffer
-
-    # Create shuffle pattern
-    shuffle_pattern = torch.zeros(groupSize, dtype=torch.long, device=buffer.device)
-    for k in range(groupSize):
-        shuffle_pattern[k] = (k >> 1) + ((k & 1) << interExp)
-
-    # Reshape to (eprt, M, numGroups, groupSize)
-    reshaped = buffer_reshaped.view(eprt, M, numGroups, groupSize)
-
-    # Apply shuffle using gather
-    shuffled = torch.gather(
-        reshaped, dim=-1, index=shuffle_pattern.expand_as(reshaped).to(torch.long)
-    )
-
-    # Reshape back
-    result = shuffled.view(eprt, M, N)
-
-    # Return to original shape
-    if buffer.dim() != 3:
-        result = result.view(original_shape)
-
-    return result
-
-
-def moe_shuffle_32_16(x, eprt, M, N):
-    tile_size_major = 32
-    tile_size_minor = 16
-    tile_stride = tile_size_major * tile_size_minor
-
-    assert (
-        M % tile_size_minor == 0
-    ), f"M({M}) must be divisible by tileSizeMinor({tile_size_minor})"
-    assert (
-        N % tile_size_major == 0
-    ), f"N({N}) must be divisible by tileSizeMajor({tile_size_major})"
-
-    tiles_in_M = M // tile_size_minor
-    tiles_in_N = N // tile_size_major
-    total_tiles = tiles_in_M * tiles_in_N
-
-    x = x.view(eprt, tiles_in_M, tile_size_minor, tiles_in_N, tile_size_major)
-
-    x = x.permute(0, 1, 3, 2, 4).contiguous()
-    x = x.view(eprt, total_tiles, tile_size_minor, tile_size_major)
-
-    x = x.view(eprt, M, N)
-    return x
-
-
-def moe_pack_int4(
-    in_buffer: torch.Tensor,
-    eprt: int,
-    M: int,
-    N: int,
-) -> Optional[torch.Tensor]:
-
-    # Validate inputs
-    if in_buffer is None:
-        print("Neglect moe_init for NULL input/output")
-        return None
-
-    # if in_buffer.dtype != torch.int8:
-    #    print(f"Expected torch.int8 but got {in_buffer.dtype}")
-    #    return None
-
-    # Check shape consistency
-    if tuple(in_buffer.shape) != (eprt, M, N):
-        print(f"Shape mismatch: expected ({eprt}, {M}, {N}), got {in_buffer.shape}")
-        return None
-
-    # Check even number of elements in the last dimension
-    if eprt * M * N % 2 != 0:
-        print("The element number of buffer should be even.")
-        return None
-
-    # Calculate output shape
-    total_elems = eprt * M * N
-    out_len = total_elems // 2
-
-    # Reshape input to 1D for easier processing
-    flattened = in_buffer.view(-1)
-
-    # Create output tensor
-    out_buffer = torch.empty(out_len, dtype=torch.int8, device=in_buffer.device)
-
-    # Vectorized packing
-    # Extract lower 4 bits from even indices
-    v0 = flattened[::2] & 0x0F
-    # Extract lower 4 bits from odd indices
-    v1 = flattened[1::2] & 0x0F
-
-    # Shift v1 left by 4 bits and pack with v0
-    out_buffer[:] = v0 | (v1 << 4)
-
-    # Reshape to match expected output dimensions
-    return out_buffer.view(eprt, M, N // 2)
-
-
 def save_buffer_to_file(
     buffer: torch.Tensor,
     filename: str,
@@ -1115,7 +985,7 @@ def test_fmoe_lqq(
         exp_bias1 = torch.clamp(
             torch.randn((eprt * inter_dim), dtype=dtypes.bf16, device="cuda"), -1.0, 1.0
         )
-    w1_qt, w1_scale = aiter.pertoken_quant(w1, quant_dtype=torch.int8, dtypeMax=118)
+    w1_qt, w1_scale = aiter.pertoken_quant(w1, quant_dtype=torch.int8, dtypeMax=119)
     w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero_uint8, w1_lqq_zero = moe_lqq_quant(w1_qt)
     # w1_qt_1 = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
     w1_qt_2 = moe_lqq_dequant_xor(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero_uint8)
@@ -1131,43 +1001,10 @@ def test_fmoe_lqq(
     # save_int8_to_file(w1_lqq_zero, "./feifei/w1_lqq_zero", format="text")
     # save_int8_to_file(w1_lqq_zero_uint8, "./feifei/w1_lqq_zero_uint8", format="text")
     # save_int8_to_file(w1_qt_2, "./feifei/w1_qt_2", format="text")
-
     # -----------------------------------------------------------------------------------
-    # shuffle w1 for kernel
-    w1_lqq_uint4_shf_inter = moe_shuffle_inter(
-        w1_lqq_uint4, eprt, sz_GU // model_dim // eprt, model_dim, 6
-    )
-    # save_buffer_to_file(
-    #    w1_lqq_uint4_shf_inter, "./feifei/w1_lqq_uint4_shf_inter", format="binary"
-    # )
-    # save_int8_to_file(
-    #    w1_lqq_uint4_shf_inter, "./feifei/w1_lqq_uint4_shf21", format="text"
-    # )
-    w1_lqq_uint4_shf2 = moe_shuffle_32_16(
-        w1_lqq_uint4_shf_inter, eprt, sz_GU // model_dim // eprt, model_dim
-    )
-    # save_int8_to_file(w1_lqq_uint4_shf2, "./feifei/w1_lqq_uint4_shf22", format="text")
-    # save_buffer_to_file(
-    #    w1_lqq_uint4_shf2, "./feifei/w1_lqq_uint4_shf2", format="binary"
-    # )
-    w1_lqq_pack = moe_pack_int4(
-        w1_lqq_uint4_shf2, eprt, sz_GU // model_dim // eprt, model_dim
-    )
-    w1_lqq = w1_lqq_pack.view(dtypes.i4x2)
-    # save_buffer_to_file(w1_lqq_pack, "./feifei/w1_lqq_pack", format="binary")
-    w1_lqq_scale_shf = shuffle_scale_zero_lqq(w1_lqq_scale, (4, 16))
-    # save_buffer_to_file(w1_lqq_scale_shf, "./feifei/w1_lqq_scale_shf", format="binary")
-    w1_lqq_zero_uint8_shf = shuffle_scale_zero_lqq(w1_lqq_zero_uint8, (4, 16))
-    # save_buffer_to_file(
-    #    w1_lqq_zero_uint8_shf, "./feifei/w1_lqq_zero_uint8_shf", format="binary"
-    # )
-
-    # gu quant for cpu ref
-    # w1_qt = moe_lqq_dequant(w1_lqq_uint4, w1_lqq_scale, w1_lqq_zero)
-    # save_int8_to_file(w1_qt, "./feifei/w1_qt", format="text")
-    # gu quant scale for cpu ref and kernel
-    # w1_scale = moe_init_float(eprt, GU_dqn_size // eprt // GU_dqn_k, GU_dqn_k, 1)
-    # save_buffer_to_file(w1_scale, "./feifei/w1_scale", format="text")
+    w1_lqq = shuffle_weight_lqq_a8w4(w1_lqq_uint4).view(dtypes.i4x2)
+    w1_lqq_scale_shf = shuffle_scale_zero_lqq_a8w4(w1_lqq_scale, (4, 16))
+    w1_lqq_zero_uint8_shf = shuffle_scale_zero_lqq_a8w4(w1_lqq_zero_uint8, (4, 16))
 
     ######################################################################################
     # w2 = (
@@ -1197,32 +1034,9 @@ def test_fmoe_lqq(
     w2_lqq_uint4 = moe_init_uint4(eprt, model_dim, inter_dim, 1)
     # save_buffer_to_file(w2_lqq_uint4, "./feifei/w2_lqq_uint4", format="binary")
 
-    # shuffle w2 for kernel
-    w2_lqq_uint4_shf_inter = moe_shuffle_inter(
-        w2_lqq_uint4, eprt, model_dim, inter_dim, 6
-    )
-    # save_buffer_to_file(
-    #    w2_lqq_uint4_shf_inter, "./feifei/w2_lqq_uint4_shf_inter", format="binary"
-    # )
-    # save_int8_to_file(
-    #    w2_lqq_uint4_shf_inter, "./feifei/w2_lqq_uint4_shf21", format="text"
-    # )
-    w2_lqq_uint4_shf2 = moe_shuffle_32_16(
-        w2_lqq_uint4_shf_inter, eprt, model_dim, inter_dim
-    )
-    # save_int8_to_file(w2_lqq_uint4_shf2, "./feifei/w2_lqq_uint4_shf22", format="text")
-    # save_buffer_to_file(
-    #    w2_lqq_uint4_shf2, "./feifei/w2_lqq_uint4_shf2", format="binary"
-    # )
-    w2_lqq_pack = moe_pack_int4(w2_lqq_uint4_shf2, eprt, model_dim, inter_dim)
-    w2_lqq = w2_lqq_pack.view(dtypes.i4x2)
-    # save_buffer_to_file(w2_lqq_pack, "./feifei/w2_lqq_pack", format="binary")
-    w2_lqq_scale_shf = shuffle_scale_zero_lqq(w2_lqq_scale, (4, 16))
-    # save_buffer_to_file(w2_lqq_scale_shf, "./feifei/w2_lqq_scale_shf", format="binary")
-    w2_lqq_zero_uint8_shf = shuffle_scale_zero_lqq(w2_lqq_zero_uint8, (4, 16))
-    # save_buffer_to_file(
-    #    w2_lqq_zero_uint8_shf, "./feifei/w2_lqq_zero_uint8_shf", format="binary"
-    # )
+    w2_lqq = shuffle_weight_lqq_a8w4(w2_lqq_uint4).view(dtypes.i4x2)
+    w2_lqq_scale_shf = shuffle_scale_zero_lqq_a8w4(w2_lqq_scale, (4, 16))
+    w2_lqq_zero_uint8_shf = shuffle_scale_zero_lqq_a8w4(w2_lqq_zero_uint8, (4, 16))
 
     # gu quant for cpu ref
     w2_qt = moe_lqq_dequant_xor(w2_lqq_uint4, w2_lqq_scale, w2_lqq_zero_uint8)
